@@ -17,6 +17,10 @@ CONTRACT_FIELDS = (
 def model_contract(cfg):
     result = {name: getattr(cfg, name, None) for name in CONTRACT_FIELDS}
     result['drop_root_joint'] = getattr(cfg, 'drop_root_joint', True)
+    if getattr(cfg, 'interaction_mode', 'legacy') == 'joint_pair':
+        result['interaction_mode'] = 'joint_pair'
+        result['relation_agent_sizes'] = cfg.relation_agent_sizes
+        result['relation_bone_edges'] = cfg.relation_bone_edges
     return result
 
 
@@ -36,9 +40,10 @@ def load_checkpoint(path, model, cfg):
         raise ValueError('Checkpoint has no matching implementation version. Retrain with the aligned '
                          'code; unversioned historical weights cannot certify this paper/code contract.')
     expected = model_contract(cfg)
-    if record.get('model_contract') != expected:
-        different = [key for key, value in expected.items()
-                     if record.get('model_contract', {}).get(key) != value]
+    saved = record.get('model_contract') or {}
+    if saved != expected:
+        different = sorted(key for key in saved.keys() | expected.keys()
+                           if key not in saved or key not in expected or saved[key] != expected[key])
         raise ValueError(f'Checkpoint configuration mismatch: {different}.')
     model.load_state_dict(record['state_dict'], strict=True)
     return record

@@ -2,6 +2,8 @@ import math
 import torch
 from torch import nn
 
+from models.joint_pair_interaction import JointPairInteraction
+
 
 def timestep_embedding(timesteps, dim, max_period=10000):
     half = dim // 2
@@ -246,6 +248,10 @@ class MotionTransformerTwoStage(nn.Module):
                  activation="gelu",
                  stage1_num_layers=None,
                  dit_attn_mode="spatio_temporal",
+                 interaction_mode="legacy",
+                 idct_obs=None,
+                 relation_agent_sizes=None,
+                 relation_bone_edges=(),
                  **kargs):
         super().__init__()
         del activation, kargs
@@ -295,6 +301,23 @@ class MotionTransformerTwoStage(nn.Module):
                 f"stage1_num_layers must be in [0, {num_layers}], got {self.stage1_num_layers}."
             )
         self.dit_attn_mode = dit_attn_mode
+        if interaction_mode not in ("legacy", "joint_pair"):
+            raise ValueError(f"Unknown interaction_mode {interaction_mode!r}.")
+        has_partner = self.robot_cond_joint_num > 0
+        use_legacy_attention = has_partner and interaction_mode == "legacy"
+        self.joint_pair_interaction = None
+        if has_partner and interaction_mode == "joint_pair":
+            if idct_obs is None or idct_obs.shape != (self.cond_frames, self.cond_frames):
+                raise ValueError("Joint-pair attention requires the full observation IDCT matrix.")
+            agent_sizes = relation_agent_sizes or (self.human_cond_joint_num, self.robot_cond_joint_num)
+            if (agent_sizes[0] != self.human_cond_joint_num or sum(agent_sizes) != self.cond_joint_num
+                    or any(size < 1 for size in agent_sizes)):
+                raise ValueError("Joint-pair agent sizes must partition the condition joints, human first.")
+            if latent_dim % num_heads:
+                raise ValueError("Joint-pair attention needs latent_dim divisible by num_heads.")
+            self.joint_pair_interaction = JointPairInteraction(
+                idct_obs, agent_sizes, relation_bone_edges, latent_dim, num_heads, dropout,
+            )
 
         self.motion_joint_embed = nn.Linear(3, latent_dim)
         self.t_embedder = nn.Sequential(
@@ -316,12 +339,12 @@ class MotionTransformerTwoStage(nn.Module):
             nn.SiLU(),
             nn.Linear(latent_dim, latent_dim),
         )
-        self.spatial_cross_attn = CrossAttention(latent_dim, num_heads=num_heads, dropout=dropout) if self.robot_cond_joint_num > 0 else None
-        self.spatial_norm_q = nn.LayerNorm(latent_dim) if self.robot_cond_joint_num > 0 else None
-        self.spatial_norm_kv = nn.LayerNorm(latent_dim) if self.robot_cond_joint_num > 0 else None
-        self.temporal_cross_attn = CrossAttention(latent_dim, num_heads=num_heads, dropout=dropout) if self.robot_cond_joint_num > 0 else None
-        self.temporal_norm_q = nn.LayerNorm(latent_dim) if self.robot_cond_joint_num > 0 else None
-        self.temporal_norm_kv = nn.LayerNorm(latent_dim) if self.robot_cond_joint_num > 0 else None
+        self.spatial_cross_attn = CrossAttention(latent_dim, num_heads=num_heads, dropout=dropout) if use_legacy_attention else None
+        self.spatial_norm_q = nn.LayerNorm(latent_dim) if use_legacy_attention else None
+        self.spatial_norm_kv = nn.LayerNorm(latent_dim) if use_legacy_attention else None
+        self.temporal_cross_attn = CrossAttention(latent_dim, num_heads=num_heads, dropout=dropout) if use_legacy_attention else None
+        self.temporal_norm_q = nn.LayerNorm(latent_dim) if use_legacy_attention else None
+        self.temporal_norm_kv = nn.LayerNorm(latent_dim) if use_legacy_attention else None
         self.interaction_token_proj = nn.Sequential(
             nn.LayerNorm(latent_dim),
             nn.Linear(latent_dim, latent_dim),
@@ -421,6 +444,11 @@ class MotionTransformerTwoStage(nn.Module):
         """[B,T,J,d] -> Linear(T,P) -> [B,K,J,d], K <= P."""
         return projection(tokens.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)[:, :num_coefficients]
 
+    def _observed_joint_tokens(self, motion, embedding, joint_positions):
+        coefficients = motion.unflatten(-1, (-1, 3))
+        frequency_positions = self.cond_time_pos_embed[:, :motion.shape[1]].unsqueeze(2)
+        return embedding(coefficients) + frequency_positions + joint_positions
+
     def encode_human_condition(self, mod, num_coefficients=None):
         bsz, seq_len, _ = mod.shape
         num_coefficients = self.num_frames if num_coefficients is None else num_coefficients
@@ -440,8 +468,19 @@ class MotionTransformerTwoStage(nn.Module):
         ))
         # Eq. (3): project DCT xyz to d before adding [1,T,1,d] and [1,1,J,d].
         # Interaction queries are observed coordinates, independent of the GCN.
-        human_tokens = self.human_joint_embed(human_motion) + time_pe + self.human_joint_pos_embed
+        human_tokens = self._observed_joint_tokens(
+            mod[:, :, :human_dim], self.human_joint_embed, self.human_joint_pos_embed,
+        )
         return human_tokens, stage1_tokens, human_global
+
+    def joint_pair_attention(self, mod):
+        """Inspect pre-dropout weights [B, heads, human joints, partner joints]."""
+        if self.joint_pair_interaction is None or self.stage1_num_layers == self.num_layers:
+            raise ValueError("Joint-pair attention requires an active joint-pair interaction stage.")
+        human, partner = mod.split((self.input_feats, self.cond_feats - self.input_feats), dim=-1)
+        human_tokens = self._observed_joint_tokens(human, self.human_joint_embed, self.human_joint_pos_embed)
+        partner_tokens = self._observed_joint_tokens(partner, self.robot_joint_embed, self.robot_joint_pos_embed)
+        return self.joint_pair_interaction.attention_weights(mod, human_tokens, partner_tokens)[0]
 
     def encode_interaction_condition(self, mod, human_tokens, num_coefficients=None):
         bsz, seq_len, _ = mod.shape
@@ -455,11 +494,27 @@ class MotionTransformerTwoStage(nn.Module):
             zero_global = human_tokens.new_zeros(bsz, self.latent_dim)
             return zero_tokens, zero_global
 
-        human_dim = self.human_cond_joint_num * 3
-        time_pe = self.cond_time_pos_embed[:, :seq_len].unsqueeze(2)
-        robot_motion = mod[:, :, human_dim:].reshape(bsz, seq_len, self.robot_cond_joint_num, 3)
-        robot_tokens = self.robot_joint_embed(robot_motion) + time_pe + self.robot_joint_pos_embed
+        robot_tokens = self._observed_joint_tokens(
+            mod[:, :, self.input_feats:], self.robot_joint_embed, self.robot_joint_pos_embed,
+        )
+        has_partner = None
+        if self.joint_pair_interaction is not None:
+            interaction, has_partner = self.joint_pair_interaction(mod, human_tokens, robot_tokens)
+        else:
+            interaction = self._legacy_interaction(human_tokens, robot_tokens)
 
+        stage2_tokens = self.align_condition_frequency(
+            self.interaction_token_proj(interaction),
+            self.interaction_frequency_proj, num_coefficients,
+        )
+        interaction_global = self.interaction_global_proj(self.interaction_global_pool(stage2_tokens.flatten(1, 2)))
+        if has_partner is not None:
+            stage2_tokens = stage2_tokens * has_partner[:, None, None, None]
+            interaction_global = interaction_global * has_partner[:, None]
+        return stage2_tokens, interaction_global
+
+    def _legacy_interaction(self, human_tokens, robot_tokens):
+        bsz, seq_len, _, _ = human_tokens.shape
         human_spatial_query = human_tokens.reshape(bsz * seq_len, self.human_cond_joint_num, self.latent_dim)
         robot_spatial_context = robot_tokens.reshape(bsz * seq_len, self.robot_cond_joint_num, self.latent_dim)
         spatial_interaction = self.spatial_cross_attn(
@@ -482,18 +537,9 @@ class MotionTransformerTwoStage(nn.Module):
             self.temporal_norm_q(human_temporal_query),
             self.temporal_norm_kv(robot_temporal_context)
         )
-        temporal_interaction = temporal_interaction.reshape(
+        return temporal_interaction.reshape(
             bsz, self.human_cond_joint_num, seq_len, self.latent_dim
         ).transpose(1, 2)
-
-        stage2_tokens = self.align_condition_frequency(
-            self.interaction_token_proj(temporal_interaction),
-            self.interaction_frequency_proj, num_coefficients,
-        )
-        interaction_global = self.interaction_global_proj(
-            self.interaction_global_pool(stage2_tokens.reshape(bsz, num_coefficients * self.human_cond_joint_num, self.latent_dim))
-        )
-        return stage2_tokens, interaction_global
 
     def frequency_partner_context(self, partner_tokens):
         """Explicit joint alignment missing from the manuscript's Eq. (5).

@@ -46,7 +46,7 @@ python main.py --cfg chico --mode train --exp_name chico
 
 Training on CoMad:
 
-python main.py --cfg comad --mode train --exp_name comad
+python main.py --cfg comad --mode train --exp_name comad_11x10
 
 
 ### 🔎 To Evaluation
@@ -63,7 +63,44 @@ python main.py --cfg chico --mode eval --ckpt ./results/chico/models/best_ema.pt
 
 Evaluate on CoMad:
 
-python main.py --cfg comad --mode eval --ckpt ./results/comad/models/best_ema.pt
+python main.py --cfg comad --mode eval --exp_name comad_11x10 --ckpt ./results/comad_11x10/models/best_ema.pt
+
+The CoMaD configuration reads 11 human markers and 10 robot points in their
+recorded order and predicts all 11 human markers. Use the CoMaD HR files with
+this layout or set explicit, verified index lists in the configuration for a
+different source layout. Earlier 9+2 checkpoints require their original layout.
+Default run directories for 11+10 are `comad_11x10` and
+`comad_11x10_joint_pair`.
+
+### Explicit joint-pair interaction
+
+Use `--interaction_mode joint_pair` to train with a relation-aware partner
+encoder. It learns attention biases from observed distance histories, bone
+adjacency, and agent membership. Each human joint reads from the available
+partner joints before the existing stage-II injection. The approach is
+adapted from [JRTransformer](https://arxiv.org/abs/2308.04808).
+
+| Configuration | Human joints | Observed robot joints |
+| --- | ---: | ---: |
+| `comad` | 11 | 10 robot points |
+| `chico` | 14 | 9 joints on the KUKA arm |
+| `harper3d_30hz`, `harper3d_120hz` | 20 | 21 selected Spot joints |
+
+Each configuration uses the bone links supplied by its dataset and trains
+its own checkpoint. A nine-joint dual-arm dataset can use this interaction
+module with its actual bone links and motion records.
+
+```bash
+python main.py --cfg chico --mode train --interaction_mode joint_pair
+python main.py --cfg chico --mode eval --interaction_mode joint_pair \
+    --ckpt ./results/chico_joint_pair/models/best_ema.pt --save_joint_pair_attention
+```
+
+With `--save_joint_pair_attention`, evaluation archives include an array with
+axes `[observation, head, human_joint, partner_joint]` and a head-averaged PNG
+preview for the first observation. Joint indices follow the model's condition
+ordering after root removal. Use position conditioning and a checkpoint
+trained in joint-pair mode.
 
 ## 🎥 To Visualization
 Run the following scripts for visualization purpose:
@@ -78,7 +115,7 @@ python main.py --cfg chico --mode pred --vis_row 3 --vis_col 10 --ckpt ./results
 
 Evaluate on CoMad:
 
-python main.py --cfg comad --mode pred --vis_row 3 --vis_col 10 --ckpt ./results/comad/models/best_ema.pt
+python main.py --cfg comad --mode pred --exp_name comad_11x10 --vis_row 3 --vis_col 10 --ckpt ./results/comad_11x10/models/best_ema.pt
 
 
 

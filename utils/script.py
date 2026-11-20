@@ -29,11 +29,46 @@ class LegacyConditionLengthAdapter(MotionTransformer):
         return super().forward(x, timesteps, mod=mod)
 
 
-def create_model_and_diffusion(cfg):
+def _joint_pair_layout(cfg, skeleton):
+    partner_joints = cfg.cond_joint_num - cfg.joint_num
+    partner_sizes = (partner_joints,) if partner_joints else ()
+    if partner_joints and cfg.dataset == 'comad':
+        # In mixed HH/HR configs, the second person and robot occupy separate
+        # channel blocks. Their graph edges and zero-padding masks stay separate.
+        partner_sizes = tuple(size for size in (cfg.comad_p2_joints, cfg.comad_robot_joints) if size)
+    cfg.relation_agent_sizes = (cfg.joint_num, *partner_sizes)
+    cfg.relation_bone_edges = ()
+    if skeleton is not None:
+        start = int(getattr(cfg, 'drop_root_joint', True))
+        stop = start + cfg.cond_joint_num
+        if skeleton.num_joints() < stop:
+            raise ValueError('The dataset skeleton has fewer joints than the condition layout.')
+        cfg.relation_bone_edges = tuple(sorted({
+            tuple(sorted((first - start, second - start)))
+            for first, second in skeleton.links()
+            if start <= first < stop and start <= second < stop
+        }))
+
+
+def create_model_and_diffusion(cfg, skeleton=None):
     """
     create TransLinear model and Diffusion
     """
     model_variant = getattr(cfg, 'model_variant', 'default')
+    interaction_mode = getattr(cfg, 'interaction_mode', 'legacy')
+    interaction_options = {}
+    if interaction_mode == 'joint_pair':
+        if model_variant != 'two_stage':
+            raise ValueError('Joint-pair interaction requires model_variant: two_stage.')
+        if getattr(cfg, 'use_velocity_input', False):
+            raise ValueError('Joint-pair distances require position conditioning (use_velocity_input: false).')
+        _joint_pair_layout(cfg, skeleton)
+        interaction_options = dict(
+            interaction_mode=interaction_mode, idct_obs=cfg.idct_m_obs,
+            relation_agent_sizes=cfg.relation_agent_sizes, relation_bone_edges=cfg.relation_bone_edges,
+        )
+    elif interaction_mode != 'legacy':
+        raise ValueError(f'Unknown interaction_mode {interaction_mode!r}.')
     if model_variant == 'two_stage':
         model_cls = MotionTransformerTwoStage
     elif model_variant == 'default':
@@ -55,6 +90,7 @@ def create_model_and_diffusion(cfg):
         dropout=cfg.dropout,
         stage1_num_layers=cfg.stage1_num_layers,
         dit_attn_mode=cfg.dit_attn_mode,
+        **interaction_options,
     ).to(cfg.device)
     diffusion = Diffusion(
         noise_steps=cfg.noise_steps,

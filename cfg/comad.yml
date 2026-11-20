@@ -15,8 +15,8 @@ n_pre: 15  # full P-frame future DCT spectrum (Eq. 8)
 weight_decay: 0.01  # AdamW; explicitly disclosed implementation choice
 adam_betas: [0.9, 0.999]
 adam_eps: 1.e-8
-multimodal_path: '/data/user/qkh/datasets/CoMad/multimodal/t_his15_comad_p1-9_thre0.025_t_pred15_thre0.100_filtered.npz'
-data_candi_path: '/data/user/qkh/datasets/CoMad/multimodal/data_candi_comad_p1-9_robot-2_t_his15_t_pred15_skiprate20.npz'
+multimodal_path: null  # evaluation builds neighbors from the selected test joints
+data_candi_path: null
 padding: 'LastFrame'
 Complete: False  # observations are conditions only; no inpainting
 noise_steps: 1000
@@ -52,22 +52,18 @@ vis_axis_padding: 0.25
 vis_line_width: 1.5
 vis_title_fontsize: 16
 vis_output_only: True
-comad_vis_joint_set: paper
+comad_vis_joint_set: upper_body_11
 
 # CoMad specific settings
-comad_p1_joints: 9
-comad_p2_joints: 0
-comad_robot_joints: 2
-# Paper human d=27: upper back, shoulders, elbows, wrists, hands.
-# Full 25-marker mapping: BackTop, L/RShoulderBack, L/RElbowOut,
-# L/RWristOut, L/RHandOut.
-comad_p1_joint_indices: [2, 9, 16, 7, 14, 13, 20, 8, 15]
-# Some HR JSONs are already reduced to 11 P1 markers; this fallback follows the
-# official HR loader compact marker order when full 25-marker indices are absent.
-comad_p1_fallback_joint_indices: [0, 1, 2, 3, 4, 5, 6, 9, 10]
-# Paper robot j=6: two end-effector 3-D points corresponding to hand and wrist.
-comad_robot_joint_indices: [10, 11]
-comad_robot_fallback_joint_indices: [8, 9]
+comad_p1_joints: 11
+comad_p2_joints: 11  # used only when include_person2 is enabled
+comad_robot_joints: 10
+# Keep the order of the 11-point Person_1 and 10-point Robot arrays in HR JSONs.
+# For a different source layout, set verified index lists in this same order.
+comad_p1_joint_indices: null
+comad_p1_fallback_joint_indices: null
+comad_robot_joint_indices: null
+comad_robot_fallback_joint_indices: null
 drop_root_joint: False
 include_person2: False
 include_robot: True

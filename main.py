@@ -46,6 +46,10 @@ if __name__ == '__main__':
     parser.add_argument('--num_layers', type=int, default=None)
     parser.add_argument('--stage1_num_layers', type=int, default=None,
                         help='Denoiser I blocks, inclusive range [0, num_layers]; Table VII uses 0..9')
+    parser.add_argument('--interaction_mode', choices=('legacy', 'joint_pair'), default=None,
+                        help='Use explicit joint-pair attention in the two-stage denoiser')
+    parser.add_argument('--save_joint_pair_attention', action='store_true', default=None,
+                        help='Eval only: save the conditional branch attention for each observation')
     parser.add_argument('--n_pre', type=int, default=None,
                         help='Future DCT coefficients; the paper configurations retain all t_pred coefficients')
     parser.add_argument('--batch_size', type=int, default=None)
@@ -81,6 +85,8 @@ if __name__ == '__main__':
     """setup"""
     cfg = Config(f'{args.cfg}', test=(args.mode != 'train'))
     cfg = update_config(cfg, vars(args))
+    if cfg.save_joint_pair_attention and (cfg.mode != 'eval' or cfg.interaction_mode != 'joint_pair'):
+        parser.error('--save_joint_pair_attention requires --mode eval and --interaction_mode joint_pair')
     seed_set(cfg.seed)
 
     dataset, dataset_multi_test = dataset_split(cfg)
@@ -131,7 +137,9 @@ if __name__ == '__main__':
         logger.info(f"wandb initialized: {args.wandb_project}/{run_name}")
     
     """model"""
-    model, diffusion = create_model_and_diffusion(cfg)
+    model, diffusion = create_model_and_diffusion(
+        cfg, skeleton=getattr(dataset['train'], 'skeleton', None),
+    )
     manifest_path = save_experiment_manifest(cfg, model)
     cfg.manifest_path = manifest_path
     logger.info('Resolved configuration and source hashes: %s', manifest_path)

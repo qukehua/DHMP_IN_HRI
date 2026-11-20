@@ -41,7 +41,12 @@ def update_config(cfg, args_dict):
         setattr(cfg, 'dct_m_' + suffix, dct.to(device=cfg.device, dtype=dtype))
         setattr(cfg, 'idct_m_' + suffix, idct.to(device=cfg.device, dtype=dtype))
 
-    exp_base_name = getattr(cfg, 'exp_name', None) or args_dict['cfg']
+    default_exp_name = args_dict['cfg']
+    if cfg.dataset == 'comad' and (cfg.comad_p1_joints, cfg.comad_robot_joints) == (11, 10):
+        default_exp_name += '_11x10'
+    if cfg.interaction_mode == 'joint_pair':
+        default_exp_name += '_joint_pair'
+    exp_base_name = getattr(cfg, 'exp_name', None) or default_exp_name
     if args_dict['mode'] in ('train', 'pred', 'eval'):
         cfg.cfg_dir = '%s/%s' % (cfg.base_dir, exp_base_name)
     else:
@@ -171,6 +176,8 @@ class Config:
         self.ddim_timesteps = cfg['ddim_timesteps']
         self.scheduler = cfg['scheduler']
         self.model_variant = cfg.get('model_variant', 'default')
+        self.interaction_mode = cfg.get('interaction_mode', 'legacy')
+        self.save_joint_pair_attention = cfg.get('save_joint_pair_attention', False)
         self.stage1_num_layers = cfg.get('stage1_num_layers', None)
         self.dit_attn_mode = cfg.get('dit_attn_mode', 'spatio_temporal')
 
@@ -241,13 +248,21 @@ class Config:
             self.cond_joint_num = self.total_joint_num - 1 if self.use_robot_condition else self.joint_num
         elif self.dataset == 'comad':
             self.drop_root_joint = cfg.get('drop_root_joint', False)
-            self.comad_p1_joints = cfg.get('comad_p1_joints', 9)
-            self.comad_p2_joints = cfg.get('comad_p2_joints', 9) if self.include_person2 else 0
-            self.comad_robot_joints = cfg.get('comad_robot_joints', 2) if self.include_robot else 0
-            self.comad_p1_joint_indices = cfg.get('comad_p1_joint_indices', [2, 9, 16, 7, 14, 13, 20, 8, 15])
-            self.comad_p1_fallback_joint_indices = cfg.get('comad_p1_fallback_joint_indices', [0, 1, 2, 3, 4, 5, 6, 9, 10])
-            self.comad_robot_joint_indices = cfg.get('comad_robot_joint_indices', [10, 11])
-            self.comad_robot_fallback_joint_indices = cfg.get('comad_robot_fallback_joint_indices', [8, 9])
+            self.comad_p1_joints = cfg.get('comad_p1_joints', 11)
+            self.comad_p2_joints = cfg.get('comad_p2_joints', self.comad_p1_joints) if self.include_person2 else 0
+            self.comad_robot_joints = cfg.get('comad_robot_joints', 10) if self.include_robot else 0
+            self.comad_p1_joint_indices = cfg.get(
+                'comad_p1_joint_indices', [2, 9, 16, 7, 14, 13, 20, 8, 15] if self.comad_p1_joints == 9 else None,
+            )
+            self.comad_p1_fallback_joint_indices = cfg.get(
+                'comad_p1_fallback_joint_indices', [0, 1, 2, 3, 4, 5, 6, 9, 10] if self.comad_p1_joints == 9 else None,
+            )
+            self.comad_robot_joint_indices = cfg.get(
+                'comad_robot_joint_indices', [10, 11] if self.comad_robot_joints == 2 else None,
+            )
+            self.comad_robot_fallback_joint_indices = cfg.get(
+                'comad_robot_fallback_joint_indices', [8, 9] if self.comad_robot_joints == 2 else None,
+            )
             self.total_joint_num = self.comad_p1_joints + self.comad_p2_joints + self.comad_robot_joints
             self.output_total_joints = self.comad_p1_joints if self.predict_human_only else self.total_joint_num
             self.joint_num = self.output_total_joints - 1 if self.drop_root_joint else self.output_total_joints
@@ -263,7 +278,7 @@ class Config:
             self.comad_motive_to_interact_axes = cfg.get("comad_motive_to_interact_axes", False)
             # CoMaD visualization can use compact marker sets rather than all 25 markers:
             # upper_body -> 11-marker P1 upper body, upper_body_25 -> full-mapping arms.
-            self.comad_vis_joint_set = cfg.get("comad_vis_joint_set", "auto")
+            self.comad_vis_joint_set = cfg.get("comad_vis_joint_set", "upper_body_11" if self.comad_p1_joints == 11 else "auto")
         elif self.dataset == '3dpw':
             # 3DPW: two persons, each 24 SMPL joints (total 48).
             self.total_joint_num = 48

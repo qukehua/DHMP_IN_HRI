@@ -9,6 +9,21 @@ import time
 from datetime import datetime
 
 
+def render_joint_pair_attention(weights, output):
+    """Save a heatmap whose rows query and columns supply motion features."""
+    fig, ax = plt.subplots(figsize=(7, 5), layout='constrained')
+    try:
+        heatmap = ax.imshow(weights, cmap='viridis', aspect='auto', vmin=0, vmax=1)
+        ax.set_xlabel('Partner joint index')
+        ax.set_ylabel('Human joint index')
+        ax.set_xticks(np.arange(weights.shape[1]))
+        ax.set_yticks(np.arange(weights.shape[0]))
+        fig.colorbar(heatmap, ax=ax, label='Mean attention over heads')
+        fig.savefig(output, dpi=160)
+    finally:
+        plt.close(fig)
+
+
 def render_animation(skeleton, poses_generator, algos, t_hist, fix_0=True, azim=0.0,
                      elev=15.0, axis_radius=1.5, output=None, mode='pred',
                      size=2, ncol=5, bitrate=3000, dpi=80, coord_order=(0, 1, 2),

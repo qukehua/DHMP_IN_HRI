@@ -12,7 +12,8 @@ from tqdm import tqdm
 from utils.experiment import _json_value
 from utils.metrics import compute_all_metrics
 from utils.script import sample_preprocessing
-from utils.motion_latent import prepare_motion_inputs, decode_future_motion
+from utils.motion_latent import prepare_motion_inputs, decode_future_motion, encode_observation
+from utils.visualization import render_joint_pair_attention
 
 
 METRIC_NAMES = ['APD', 'ADE', 'FDE', 'MMADE', 'MMFDE', 'ADE-m', 'FDE-m',
@@ -37,6 +38,10 @@ def compute_stats(diffusion, multimodal_dict, model, logger, cfg, wandb_logger=N
     k = getattr(cfg, 'eval_samples', 50)
     if not isinstance(k, int) or k < 1 or count < 1:
         raise ValueError('Evaluation requires positive sample and observation counts.')
+    save_attention = getattr(cfg, 'save_joint_pair_attention', False)
+    if save_attention and (getattr(model, 'joint_pair_interaction', None) is None
+                           or model.stage1_num_layers == model.num_layers):
+        raise ValueError('Saving joint-pair attention requires an active joint-pair interaction stage.')
     chunk_size = max(1, min(int(getattr(cfg, 'eval_batch_size', cfg.batch_size)), count))
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     run_dir = Path(cfg.result_dir) / ('evaluation_' + stamp)
@@ -58,6 +63,13 @@ def compute_stats(diffusion, multimodal_dict, model, logger, cfg, wandb_logger=N
         'window_ids': _json_value(multimodal_dict.get('window_ids', list(range(count)))),
         'neighbor_indices': [np.asarray(x).tolist() for x in multimodal_dict.get('neighbor_indices', [])],
     }
+    if save_attention:
+        metadata['joint_pair_attention'] = {
+            'axes': ['observation', 'head', 'human_joint', 'partner_joint'],
+            'joint_order': 'condition joints after root removal, human joints first',
+            'source': 'conditional branch, before dropout, computed once per observation',
+            'preview': 'joint_pair_attention_00000000.png (mean over heads)',
+        }
     metadata_path = run_dir / 'metadata.json'
     manifest = getattr(cfg, 'manifest_path', None)
     if manifest and Path(manifest).is_file():
@@ -86,11 +98,18 @@ def compute_stats(diffusion, multimodal_dict, model, logger, cfg, wandb_logger=N
                 gt = multimodal_dict['gt_group'][start:end]
                 gt_multi = multimodal_dict['traj_gt_arr'][start:end]
                 offsets = np.cumsum([0] + [len(x) for x in gt_multi])
+                attention_data = {}
+                if save_attention:
+                    weights = model.joint_pair_attention(encode_observation(condition, cfg)).cpu().numpy()
+                    attention_data['joint_pair_attention'] = weights
+                    if start == 0:
+                        render_joint_pair_attention(weights[0].mean(axis=0), run_dir / 'joint_pair_attention_00000000.png')
                 np.savez_compressed(
                     run_dir / f'predictions_{start:08d}_{end:08d}.npz',
                     sample_indices=np.arange(start, end), observations=observed,
                     predictions=predictions, ground_truth=gt,
                     multimodal_ground_truth=np.concatenate(gt_multi), multimodal_offsets=offsets,
+                    **attention_data,
                 )
                 for i in range(end - start):
                     values = compute_all_metrics(torch.from_numpy(predictions[i]).to(cfg.device),
