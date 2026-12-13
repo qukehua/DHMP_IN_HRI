@@ -124,3 +124,37 @@ python main.py --cfg comad --mode pred --exp_name comad_11x10 --vis_row 3 --vis_
 Project structure is borrowed from [TransFusion](https://github.com/sibotian96/TransFusion). We would like to thank the authors for making their code publicly available.
 
 
+
+### Experimental independent diffusion cascade with joint-specific gates
+
+The existing `two_stage` and `legacy` paths remain unchanged. Enable the
+new architecture explicitly for a fresh training run:
+
+```bash
+python main.py --cfg chico --mode train --model_variant cascade --interaction_mode joint_pair --coarse_ddim_timesteps 8
+python main.py --cfg chico --mode eval --model_variant cascade --interaction_mode joint_pair --coarse_ddim_timesteps 8 --ckpt ./results/chico_joint_pair_cascade/models/best_ema.pt
+```
+
+Stage I is a separately parameterized human-only diffusion model with a clean
+future DCT (x0) regression objective. It samples a coarse future using a short
+DDIM chain (8 steps by default). Stage II is a separate conditional diffusion
+of the residual (ground truth minus sampled coarse), with its own timestep,
+noise and epsilon-prediction objective. During training the coarse condition
+is sampled from fresh noise with no gradient and no ground-truth future
+access; the same coarse sampler is used at inference. Add the denoised
+residual to the sampled coarse future before IDCT. The two losses are
+optimized together; no independent sequential training is implied.
+
+The refinement interaction branch learns one sigmoid gate per target joint
+from its observed motion tokens and selected partner features. The gate
+scales aligned interaction tokens before pooling, and the mean gate scales
+the projected global interaction cue. Missing partners force zero gates and
+zero interaction conditions. The joint-pair softmax remains a separate
+relative relevance distribution; `model.joint_gate_values(mod)` exposes
+the pre-injection gates for inspection.
+
+Existing checkpoints are not interchangeable with the cascade. Retrain and
+rerun metrics and ablations before reporting results. Both chains share the
+configured schedule family and number of training diffusion indices but
+have separate reverse trajectories. The total inference cost includes both
+chains (8 + 100 steps with the standard configuration).

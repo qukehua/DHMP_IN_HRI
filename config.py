@@ -32,7 +32,14 @@ def update_config(cfg, args_dict):
         raise ValueError('AdamW weight_decay must be nonnegative.')
     if not isinstance(cfg.eval_samples, int) or cfg.eval_samples < 1:
         raise ValueError('eval_samples must be a positive integer.')
-    cfg.diffusion_target = 'future_dct'
+    if cfg.model_variant == 'cascade':
+        if cfg.interaction_mode != 'joint_pair' or cfg.use_velocity_input or cfg.velocity_loss_weight != 0:
+            raise ValueError('Cascade requires joint_pair, position input, and zero velocity loss.')
+        if not 0 < cfg.coarse_loss_weight < float('inf'):
+            raise ValueError('coarse_loss_weight must be positive and finite.')
+        if not isinstance(cfg.coarse_ddim_timesteps, int) or not 1 <= cfg.coarse_ddim_timesteps <= cfg.noise_steps:
+            raise ValueError('Invalid coarse_ddim_timesteps.')
+    cfg.diffusion_target = 'future_dct' if cfg.model_variant != 'cascade' else 'coarse_future_and_residual_dct'
     cfg.implementation_version = 'refusion_future_dct_v2'
     # Eq. (1) uses D_T for observations; Eqs. (8), (24) use D_P for futures.
     # Never construct a DCT basis over the concatenated observation and future.
@@ -46,6 +53,8 @@ def update_config(cfg, args_dict):
         default_exp_name += '_11x10'
     if cfg.interaction_mode == 'joint_pair':
         default_exp_name += '_joint_pair'
+    if cfg.model_variant == 'cascade':
+        default_exp_name += '_cascade'
     exp_base_name = getattr(cfg, 'exp_name', None) or default_exp_name
     if args_dict['mode'] in ('train', 'pred', 'eval'):
         cfg.cfg_dir = '%s/%s' % (cfg.base_dir, exp_base_name)
@@ -176,6 +185,8 @@ class Config:
         self.ddim_timesteps = cfg['ddim_timesteps']
         self.scheduler = cfg['scheduler']
         self.model_variant = cfg.get('model_variant', 'default')
+        self.coarse_ddim_timesteps = cfg.get('coarse_ddim_timesteps', min(8, self.noise_steps))
+        self.coarse_loss_weight = cfg.get('coarse_loss_weight', 1.0)
         self.interaction_mode = cfg.get('interaction_mode', 'legacy')
         self.save_joint_pair_attention = cfg.get('save_joint_pair_attention', False)
         self.stage1_num_layers = cfg.get('stage1_num_layers', None)

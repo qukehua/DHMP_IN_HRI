@@ -46,6 +46,9 @@ if __name__ == '__main__':
     parser.add_argument('--num_layers', type=int, default=None)
     parser.add_argument('--stage1_num_layers', type=int, default=None,
                         help='Denoiser I blocks, inclusive range [0, num_layers]; Table VII uses 0..9')
+    parser.add_argument('--model_variant', choices=('default', 'two_stage', 'cascade'), default=None)
+    parser.add_argument('--coarse_ddim_timesteps', type=int, default=None)
+    parser.add_argument('--coarse_loss_weight', type=float, default=None)
     parser.add_argument('--interaction_mode', choices=('legacy', 'joint_pair'), default=None,
                         help='Use explicit joint-pair attention in the two-stage denoiser')
     parser.add_argument('--save_joint_pair_attention', action='store_true', default=None,

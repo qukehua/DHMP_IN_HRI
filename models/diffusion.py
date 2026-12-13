@@ -3,6 +3,7 @@
 import math
 import numpy as np
 import torch
+from torch.nn import functional as F
 
 
 def sqrt_beta_schedule(timesteps, s=0.0001):
@@ -51,7 +52,7 @@ class Diffusion:
                  motion_size=(35, 66), device="cuda", padding=None,
                  EnableComplete=False, ddim_timesteps=100, scheduler='Linear',
                  model_type='data', mod_enable=True, mod_test=0.5,
-                 dct=None, idct=None, n_pre=10):
+                 dct=None, idct=None, n_pre=10, coarse_ddim_timesteps=None):
         if int(noise_steps) != noise_steps or noise_steps < 1:
             raise ValueError("noise_steps must be a positive integer.")
         if int(ddim_timesteps) != ddim_timesteps or not 1 <= ddim_timesteps <= noise_steps:
@@ -71,6 +72,10 @@ class Diffusion:
         self.alpha = 1. - self.beta
         self.alpha_hat = torch.cumprod(self.alpha, dim=0)
         self.ddim_timesteps = int(ddim_timesteps)
+        self.coarse_ddim_timesteps = (min(8, self.noise_steps) if coarse_ddim_timesteps is None
+                                      else coarse_ddim_timesteps)
+        if not isinstance(self.coarse_ddim_timesteps, int) or not 1 <= self.coarse_ddim_timesteps <= self.noise_steps:
+            raise ValueError('coarse_ddim_timesteps must be in [1, noise_steps].')
 
         # Legacy constructor fields remain readable, but padding and full-motion
         # DCT matrices never participate in the future-only diffusion process.
@@ -117,6 +122,72 @@ class Diffusion:
         """Draw training indices uniformly from {1,...,K}, including K."""
         return torch.randint(low=1, high=self.noise_steps + 1, size=(n,))
 
+    @torch.no_grad()
+    def sample_coarse(self, model, mod, noise):
+        """Independent human-only reverse chain; returns a clean future DCT sample.
+
+        The coarse model predicts x0 directly for stable on-the-fly training
+        rollouts, even before the denoiser has converged.
+        """
+        if tuple(noise.shape[1:]) != self.motion_size:
+            raise ValueError("Incorrect coarse noise shape.")
+        x = noise
+        count = x.shape[0]
+        steps = self.coarse_ddim_timesteps
+        indices = (np.arange(1, steps + 1) * self.noise_steps + steps - 1) // steps
+        previous = np.append(np.array([0]), indices[:-1])
+        # Disable dropout during both training rollouts and inference; restore it.
+        was_training = model.coarse.training
+        model.coarse.eval()
+        try:
+            for k, prev in zip(indices[::-1], previous[::-1]):
+                t = torch.full((count,), int(k), device=x.device, dtype=torch.long)
+                a = self.alpha_hat[int(k)]
+                ap = self.alpha_hat[int(prev)]
+                clean = model.predict_coarse(x, t, mod)
+                eps = (x - a.sqrt() * clean) / (1 - a).sqrt()
+                x = ap.sqrt() * clean + (1 - ap).sqrt() * eps
+        finally:
+            model.coarse.train(was_training)
+        return x
+
+    def cascade_losses(self, model, clean, mod, coarse_weight=1.0):
+        """Separate noise draws/timesteps and supervised objectives per chain."""
+        k1 = self.sample_timesteps(clean.shape[0]).to(clean.device)
+        noisy, _ = self.noise_motion(clean, k1)
+        coarse_loss = F.mse_loss(model.predict_coarse(noisy, k1, mod), clean)
+        # Never obtain the refinement condition from a noised ground-truth future.
+        coarse = self.sample_coarse(model, mod, torch.randn_like(clean))
+        residual = clean - coarse
+        k2 = self.sample_timesteps(clean.shape[0]).to(clean.device)
+        noisy_residual, eps = self.noise_motion(residual, k2)
+        refinement_loss = F.mse_loss(
+            model.predict_residual_noise(noisy_residual, k2, mod, coarse), eps)
+        return coarse_weight * coarse_loss + refinement_loss, coarse_loss, refinement_loss
+
+    @torch.no_grad()
+    def _cascade_progressive(self, model, mod, shape, noise=None):
+        dtype = mod.dtype if mod is not None else torch.float32
+        def initial():
+            return torch.randn(shape, device=self.device, dtype=dtype)
+        if isinstance(noise, (tuple, list)):
+            if len(noise) != 2:
+                raise ValueError("Cascade noise must contain (coarse, residual).")
+            coarse_noise, x = noise
+        else:
+            coarse_noise, x = initial(), initial() if noise is None else noise
+        if tuple(coarse_noise.shape) != shape or tuple(x.shape) != shape:
+            raise ValueError("Incorrect cascade noise shape.")
+        coarse = self.sample_coarse(model, mod, coarse_noise.to(self.device, dtype=dtype))
+        x = x.to(self.device, dtype=dtype)
+        for k, prev in zip(self.ddim_timestep_seq[::-1], self.ddim_timestep_prev_seq[::-1]):
+            t = torch.full((shape[0],), int(k), device=self.device, dtype=torch.long)
+            a, ap = self.alpha_hat[int(k)], self.alpha_hat[int(prev)]
+            eps = model.predict_residual_noise(x, t, mod, coarse)
+            clean_residual = (x - (1 - a).sqrt() * eps) / a.sqrt()
+            x = ap.sqrt() * clean_residual + (1 - ap).sqrt() * eps
+            yield coarse + x
+
     def sample_ddim_progressive(self, model, traj_dct, traj_dct_mod, mode_dict, noise=None):
         """Yield future-only latents [sample_num,M,3J] using deterministic DDIM.
 
@@ -130,6 +201,10 @@ class Diffusion:
         if sample_num < 1:
             raise ValueError("sample_num must be positive.")
         expected_shape = (sample_num, *self.motion_size)
+        if getattr(model, 'is_cascade', False):
+            model.eval()
+            yield from self._cascade_progressive(model, traj_dct_mod, expected_shape, noise)
+            return
         if noise is not None:
             if tuple(noise.shape) != expected_shape:
                 raise ValueError(f"Expected future noise shape {expected_shape}, got {tuple(noise.shape)}.")
