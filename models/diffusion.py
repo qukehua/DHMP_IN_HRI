@@ -201,35 +201,14 @@ class Diffusion:
         if sample_num < 1:
             raise ValueError("sample_num must be positive.")
         expected_shape = (sample_num, *self.motion_size)
-        if getattr(model, 'is_cascade', False):
-            model.eval()
-            yield from self._cascade_progressive(model, traj_dct_mod, expected_shape, noise)
-            return
-        if noise is not None:
-            if tuple(noise.shape) != expected_shape:
-                raise ValueError(f"Expected future noise shape {expected_shape}, got {tuple(noise.shape)}.")
-            x = noise.to(self.device)
-        else:
-            dtype = traj_dct_mod.dtype if traj_dct_mod is not None else torch.float32
-            x = torch.randn(expected_shape, device=self.device, dtype=dtype)
         model.eval()
-        with torch.no_grad():
-            for i in reversed(range(self.ddim_timesteps)):
-                t = torch.full((sample_num,), int(self.ddim_timestep_seq[i]), device=self.device, dtype=torch.long)
-                prev_t = torch.full((sample_num,), int(self.ddim_timestep_prev_seq[i]), device=self.device, dtype=torch.long)
-                alpha_hat = self.alpha_hat[t][:, None, None]
-                alpha_hat_prev = self.alpha_hat[prev_t][:, None, None]
-                predicted_noise = model(x, t, mod=traj_dct_mod)
-                predicted_x0 = (x - torch.sqrt(1. - alpha_hat) * predicted_noise) / torch.sqrt(alpha_hat)
-                pred_dir_xt = torch.sqrt(1. - alpha_hat_prev) * predicted_noise
-                x = torch.sqrt(alpha_hat_prev) * predicted_x0 + pred_dir_xt
-                yield x
+        yield from self._cascade_progressive(model, traj_dct_mod, expected_shape, noise)
 
     def sample_ddim(self, model, traj_dct, traj_dct_mod, mode_dict, noise=None):
         """Return future DCT coefficients [sample_num,M,3J].
 
         Pass traj_dct=None, observed DCT_T as traj_dct_mod, and a mode_dict
-        with sample_num. Optional future-shaped noise makes sampling repeatable.
+        with sample_num. Pass a pair of independent future-shaped noise tensors for repeatable sampling.
         """
         final = None
         for sample in self.sample_ddim_progressive(model, traj_dct, traj_dct_mod,

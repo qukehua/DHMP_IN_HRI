@@ -62,38 +62,6 @@ class Attention(nn.Module):
         return x
 
 
-class CrossAttention(nn.Module):
-    def __init__(self, dim, num_heads=8, dropout=0.0):
-        super().__init__()
-        if dim % num_heads != 0:
-            raise ValueError(f"CrossAttention dim ({dim}) must be divisible by num_heads ({num_heads}).")
-        self.num_heads = num_heads
-        self.head_dim = dim // num_heads
-        self.scale = self.head_dim ** -0.5
-        self.q_proj = nn.Linear(dim, dim, bias=True)
-        self.k_proj = nn.Linear(dim, dim, bias=True)
-        self.v_proj = nn.Linear(dim, dim, bias=True)
-        self.attn_drop = nn.Dropout(dropout)
-        self.proj = nn.Linear(dim, dim)
-        self.proj_drop = nn.Dropout(dropout)
-
-    def forward(self, query, context):
-        bsz, q_len, dim = query.shape
-        c_len = context.shape[1]
-        q = self.q_proj(query).reshape(bsz, q_len, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
-        k = self.k_proj(context).reshape(bsz, c_len, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
-        v = self.v_proj(context).reshape(bsz, c_len, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
-
-        attn = (q @ k.transpose(-2, -1)) * self.scale
-        attn = attn.softmax(dim=-1)
-        attn = self.attn_drop(attn)
-
-        x = (attn @ v).transpose(1, 2).reshape(bsz, q_len, dim)
-        x = self.proj(x)
-        x = self.proj_drop(x)
-        return x
-
-
 class Mlp(nn.Module):
     def __init__(self, in_features, hidden_features, dropout=0.0):
         super().__init__()
@@ -224,8 +192,8 @@ class FinalLayerJoint(nn.Module):
         return self.out_proj(x)
 
 
-class MotionTransformerTwoStage(nn.Module):
-    """Future-only DCT denoiser with independently encoded observed conditions.
+class CascadeDenoiser(nn.Module):
+    """Shared denoiser implementation instantiated independently for each cascade stage.
 
     x: [B, K, 3 * J_h], with K <= num_frames future DCT coefficients.
     mod: [B, cond_frames, 3 * (J_h + J_r)] observed DCT coefficients.
@@ -246,13 +214,10 @@ class MotionTransformerTwoStage(nn.Module):
                  num_heads=8,
                  dropout=0.2,
                  activation="gelu",
-                 stage1_num_layers=None,
                  dit_attn_mode="spatio_temporal",
-                 interaction_mode="legacy",
                  idct_obs=None,
                  relation_agent_sizes=None,
                  relation_bone_edges=(),
-                 joint_gate=False,
                  coarse_condition=False,
                  **kargs):
         super().__init__()
@@ -292,23 +257,13 @@ class MotionTransformerTwoStage(nn.Module):
                 f"got {self.input_joint_num} and {self.human_cond_joint_num}."
             )
 
-        if stage1_num_layers is None:
-            self.stage1_num_layers = min(2, num_layers)
-        else:
-            if not isinstance(stage1_num_layers, int):
-                raise ValueError(f"stage1_num_layers must be an integer, got {stage1_num_layers}.")
-            self.stage1_num_layers = stage1_num_layers
-        if not 0 <= self.stage1_num_layers <= num_layers:
-            raise ValueError(
-                f"stage1_num_layers must be in [0, {num_layers}], got {self.stage1_num_layers}."
-            )
         self.dit_attn_mode = dit_attn_mode
-        if interaction_mode not in ("legacy", "joint_pair"):
-            raise ValueError(f"Unknown interaction_mode {interaction_mode!r}.")
+        self.is_refiner = coarse_condition
+        if not self.is_refiner and self.robot_cond_joint_num:
+            raise ValueError("The coarse denoiser accepts only the target human history.")
         has_partner = self.robot_cond_joint_num > 0
-        use_legacy_attention = has_partner and interaction_mode == "legacy"
         self.joint_pair_interaction = None
-        if has_partner and interaction_mode == "joint_pair":
+        if has_partner:
             if idct_obs is None or idct_obs.shape != (self.cond_frames, self.cond_frames):
                 raise ValueError("Joint-pair attention requires the full observation IDCT matrix.")
             agent_sizes = relation_agent_sizes or (self.human_cond_joint_num, self.robot_cond_joint_num)
@@ -326,7 +281,7 @@ class MotionTransformerTwoStage(nn.Module):
         # Scalar gate per human joint; separate from partner-normalized attention.
         self.interaction_gate = (nn.Sequential(nn.LayerNorm(2 * latent_dim),
             nn.Linear(2 * latent_dim, latent_dim), nn.SiLU(), nn.Linear(latent_dim, 1))
-            if joint_gate and self.joint_pair_interaction is not None else None)
+            if self.joint_pair_interaction is not None else None)
         if self.interaction_gate is not None:
             nn.init.zeros_(self.interaction_gate[-1].weight)
             nn.init.zeros_(self.interaction_gate[-1].bias)
@@ -349,12 +304,6 @@ class MotionTransformerTwoStage(nn.Module):
             nn.SiLU(),
             nn.Linear(latent_dim, latent_dim),
         )
-        self.spatial_cross_attn = CrossAttention(latent_dim, num_heads=num_heads, dropout=dropout) if use_legacy_attention else None
-        self.spatial_norm_q = nn.LayerNorm(latent_dim) if use_legacy_attention else None
-        self.spatial_norm_kv = nn.LayerNorm(latent_dim) if use_legacy_attention else None
-        self.temporal_cross_attn = CrossAttention(latent_dim, num_heads=num_heads, dropout=dropout) if use_legacy_attention else None
-        self.temporal_norm_q = nn.LayerNorm(latent_dim) if use_legacy_attention else None
-        self.temporal_norm_kv = nn.LayerNorm(latent_dim) if use_legacy_attention else None
         self.interaction_token_proj = nn.Sequential(
             nn.LayerNorm(latent_dim),
             nn.Linear(latent_dim, latent_dim),
@@ -485,7 +434,7 @@ class MotionTransformerTwoStage(nn.Module):
 
     def joint_pair_attention(self, mod):
         """Inspect pre-dropout weights [B, heads, human joints, partner joints]."""
-        if self.joint_pair_interaction is None or self.stage1_num_layers == self.num_layers:
+        if self.joint_pair_interaction is None:
             raise ValueError("Joint-pair attention requires an active joint-pair interaction stage.")
         human, partner = mod.split((self.input_feats, self.cond_feats - self.input_feats), dim=-1)
         human_tokens = self._observed_joint_tokens(human, self.human_joint_embed, self.human_joint_pos_embed)
@@ -507,27 +456,16 @@ class MotionTransformerTwoStage(nn.Module):
         robot_tokens = self._observed_joint_tokens(
             mod[:, :, self.input_feats:], self.robot_joint_embed, self.robot_joint_pos_embed,
         )
-        has_partner = None
-        if self.joint_pair_interaction is not None:
-            interaction, has_partner = self.joint_pair_interaction(mod, human_tokens, robot_tokens)
-        else:
-            interaction = self._legacy_interaction(human_tokens, robot_tokens)
+        interaction, has_partner = self.joint_pair_interaction(mod, human_tokens, robot_tokens)
 
         stage2_tokens = self.align_condition_frequency(
             self.interaction_token_proj(interaction),
             self.interaction_frequency_proj, num_coefficients,
         )
-        gate = None
-        if self.interaction_gate is not None:
-            gate = self._interaction_gate(human_tokens, interaction, has_partner)
-            stage2_tokens = stage2_tokens * gate[:, None, :, None]
+        gate = self._interaction_gate(human_tokens, interaction, has_partner)
+        stage2_tokens = stage2_tokens * gate[:, None, :, None]
         interaction_global = self.interaction_global_proj(self.interaction_global_pool(stage2_tokens.flatten(1, 2)))
-        if gate is not None:
-            # Prevent projection biases from restoring a fully suppressed interaction.
-            interaction_global = interaction_global * gate.mean(dim=1, keepdim=True)
-        if has_partner is not None:
-            stage2_tokens = stage2_tokens * has_partner[:, None, None, None]
-            interaction_global = interaction_global * has_partner[:, None]
+        interaction_global = interaction_global * gate.mean(dim=1, keepdim=True)
         return stage2_tokens, interaction_global
 
     def _interaction_gate(self, human_tokens, interaction, has_partner):
@@ -543,47 +481,6 @@ class MotionTransformerTwoStage(nn.Module):
         partner_tokens = self._observed_joint_tokens(partner, self.robot_joint_embed, self.robot_joint_pos_embed)
         interaction, present = self.joint_pair_interaction(mod, human_tokens, partner_tokens)
         return self._interaction_gate(human_tokens, interaction, present)
-
-    def _legacy_interaction(self, human_tokens, robot_tokens):
-        bsz, seq_len, _, _ = human_tokens.shape
-        human_spatial_query = human_tokens.reshape(bsz * seq_len, self.human_cond_joint_num, self.latent_dim)
-        robot_spatial_context = robot_tokens.reshape(bsz * seq_len, self.robot_cond_joint_num, self.latent_dim)
-        spatial_interaction = self.spatial_cross_attn(
-            self.spatial_norm_q(human_spatial_query),
-            self.spatial_norm_kv(robot_spatial_context)
-        )
-        spatial_interaction = spatial_interaction.reshape(bsz, seq_len, self.human_cond_joint_num, self.latent_dim)
-
-        human_temporal_query = spatial_interaction.transpose(1, 2).reshape(
-            bsz * self.human_cond_joint_num, seq_len, self.latent_dim
-        )
-        # Eq. (5), frequency branch: J_r and J_h can differ. Mean-pool robot
-        # joints to [B,T,d], broadcast to each human joint, then attend over T.
-        # Queries/keys/values all become [B*J_h,T,d], with no joint correspondence assumed.
-        robot_temporal_context = self.frequency_partner_context(robot_tokens)
-        robot_temporal_context = robot_temporal_context.transpose(1, 2).reshape(
-            bsz * self.human_cond_joint_num, seq_len, self.latent_dim
-        )
-        temporal_interaction = self.temporal_cross_attn(
-            self.temporal_norm_q(human_temporal_query),
-            self.temporal_norm_kv(robot_temporal_context)
-        )
-        return temporal_interaction.reshape(
-            bsz, self.human_cond_joint_num, seq_len, self.latent_dim
-        ).transpose(1, 2)
-
-    def frequency_partner_context(self, partner_tokens):
-        """Explicit joint alignment missing from the manuscript's Eq. (5).
-
-        R[b,f,h,:] = sum_r X_R[b,f,r,:] / J_r, for each target joint h.
-        [B,T,J_r,d] -> [B,T,J_h,d]. Spatial attention keeps all partner
-        joints; only the frequency K/V path pools them. This is a pooled
-        partner context, not an anatomical correspondence between skeletons.
-        See docs/reviewer3_alignment.md for the required equation amendment.
-        """
-        return partner_tokens.mean(dim=2, keepdim=True).expand(
-            -1, -1, self.human_cond_joint_num, -1
-        )
 
     def forward(self, x, timesteps, mod=None, coarse=None):
         if x.ndim != 3:
@@ -605,10 +502,7 @@ class MotionTransformerTwoStage(nn.Module):
         x = x + self.pos_embed[:, :seq_len].unsqueeze(2) + self.motion_joint_pos_embed
         c_base = self.t_embedder(timestep_embedding(timesteps, self.latent_dim))
 
-        stage1_tokens = None
-        stage2_tokens = None
-        c_stage1 = c_base
-        c_stage2 = c_base
+        condition = c_base
 
         if mod is not None:
             if mod.ndim != 3:
@@ -624,21 +518,15 @@ class MotionTransformerTwoStage(nn.Module):
                     f"Condition feature mismatch: mod D={mod.shape[2]} vs expected cond_feats={self.cond_feats}."
                 )
             human_tokens, stage1_tokens, human_global = self.encode_human_condition(mod, seq_len)
-            c_stage1 = c_base + human_global
-            c_stage2 = c_stage1
-            if self.stage1_num_layers < self.num_layers:
-                stage2_tokens, interaction_global = self.encode_interaction_condition(mod, human_tokens, seq_len)
-                c_stage2 = c_base + human_global + interaction_global  # Eq. (19).
-            # Eq. (11) still initializes tokens when L_I = 0; the transition
-            # to stage II then occurs before block 0. L_II = 0 has no transition.
+            condition = c_base + human_global
             x = x + stage1_tokens
+            if self.is_refiner:
+                interaction_tokens, interaction_global = self.encode_interaction_condition(mod, human_tokens, seq_len)
+                condition = condition + interaction_global
+                x = x + interaction_tokens
 
-        for i, block in enumerate(self.blocks):
-            if i == self.stage1_num_layers and stage2_tokens is not None:
-                x = x + stage2_tokens
-            cond = c_stage1 if i < self.stage1_num_layers else c_stage2
-            x = block(x, cond)
+        for block in self.blocks:
+            x = block(x, condition)
 
-        final_condition = c_stage1 if self.stage1_num_layers == self.num_layers else c_stage2
-        x = self.final_layer(x, final_condition)
+        x = self.final_layer(x, condition)
         return x.reshape(bsz, seq_len, self.input_feats)

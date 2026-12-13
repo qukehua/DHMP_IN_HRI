@@ -24,8 +24,11 @@ Complete: False  # observations are conditions only; no inpainting
 noise_steps: 1000
 ddim_timesteps: 100
 scheduler: 'Cosine'
-model_variant: 'two_stage'  # 'default' or 'two_stage'
-stage1_num_layers: 2  # Stage 1: Block 1-2, Stage 2: Block 3-9
+model_variant: 'cascade'  # A2Fusion, the only supported model
+interaction_mode: 'joint_pair'
+coarse_ddim_timesteps: 8
+coarse_loss_weight: 1.0
+stage1_num_layers: 2  # Independent coarse denoiser (remaining blocks refine residuals)
 dit_attn_mode: 'spatio_temporal'  # 'spatio_temporal' or 'self_attention'
 num_layers: 9
 num_heads: 8

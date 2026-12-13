@@ -45,12 +45,12 @@ if __name__ == '__main__':
     parser.add_argument('--gamma', type=float, default=None)
     parser.add_argument('--num_layers', type=int, default=None)
     parser.add_argument('--stage1_num_layers', type=int, default=None,
-                        help='Denoiser I blocks, inclusive range [0, num_layers]; Table VII uses 0..9')
-    parser.add_argument('--model_variant', choices=('default', 'two_stage', 'cascade'), default=None)
+                        help='Number of coarse denoiser blocks (1 to num_layers-1)')
+    parser.add_argument('--model_variant', choices=('cascade',), default=None)
     parser.add_argument('--coarse_ddim_timesteps', type=int, default=None)
     parser.add_argument('--coarse_loss_weight', type=float, default=None)
-    parser.add_argument('--interaction_mode', choices=('legacy', 'joint_pair'), default=None,
-                        help='Use explicit joint-pair attention in the two-stage denoiser')
+    parser.add_argument('--interaction_mode', choices=('joint_pair',), default=None,
+                        help='A2Fusion relation-aware joint-pair attention (default)')
     parser.add_argument('--save_joint_pair_attention', action='store_true', default=None,
                         help='Eval only: save the conditional branch attention for each observation')
     parser.add_argument('--n_pre', type=int, default=None,
@@ -88,8 +88,8 @@ if __name__ == '__main__':
     """setup"""
     cfg = Config(f'{args.cfg}', test=(args.mode != 'train'))
     cfg = update_config(cfg, vars(args))
-    if cfg.save_joint_pair_attention and (cfg.mode != 'eval' or cfg.interaction_mode != 'joint_pair'):
-        parser.error('--save_joint_pair_attention requires --mode eval and --interaction_mode joint_pair')
+    if cfg.save_joint_pair_attention and cfg.mode != 'eval':
+        parser.error('--save_joint_pair_attention requires --mode eval')
     seed_set(cfg.seed)
 
     dataset, dataset_multi_test = dataset_split(cfg)

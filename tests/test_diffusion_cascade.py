@@ -64,3 +64,27 @@ def test_independent_ddim_chains_repeatable_with_fixed_noise():
     assert result.shape == noise[0].shape
     assert torch.isfinite(result).all()
     assert torch.equal(result, repeat)
+
+def test_all_dataset_configs_explicitly_select_cascade():
+    from pathlib import Path
+    import yaml
+    config_dir = Path(__file__).resolve().parents[1] / "cfg"
+    for path in sorted(config_dir.glob("*.yml")):
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert cfg["model_variant"] == "cascade", path
+        assert cfg["interaction_mode"] == "joint_pair", path
+        assert 0 < cfg["stage1_num_layers"] < cfg["num_layers"], path
+        assert cfg["coarse_ddim_timesteps"] == 8, path
+        assert cfg["coarse_loss_weight"] == 1.0, path
+
+
+def test_backbone_only_exposes_cascade_paths():
+    from pathlib import Path
+    from models.denoiser import CascadeDenoiser
+    model, _ = build()
+    assert isinstance(model.coarse, CascadeDenoiser)
+    assert isinstance(model.refiner, CascadeDenoiser)
+    assert model.coarse.joint_pair_interaction is None
+    assert model.refiner.interaction_gate is not None
+    assert not hasattr(model.refiner, "_legacy_interaction")
+    assert not (Path(__file__).resolve().parents[1] / "models" / "default.py").exists()

@@ -17,14 +17,12 @@ CONTRACT_FIELDS = (
 def model_contract(cfg):
     result = {name: getattr(cfg, name, None) for name in CONTRACT_FIELDS}
     result['drop_root_joint'] = getattr(cfg, 'drop_root_joint', True)
-    if getattr(cfg, 'interaction_mode', 'legacy') == 'joint_pair':
-        result['interaction_mode'] = 'joint_pair'
-        result['relation_agent_sizes'] = cfg.relation_agent_sizes
-        result['relation_bone_edges'] = cfg.relation_bone_edges
-    if getattr(cfg, 'model_variant', None) == 'cascade':
-        result['coarse_ddim_timesteps'] = cfg.coarse_ddim_timesteps
-        result['coarse_loss_weight'] = cfg.coarse_loss_weight
-        result['cascade_contract'] = 'independent_x0_and_residual_eps_with_joint_gate_v1'
+    result['interaction_mode'] = 'joint_pair'
+    result['relation_agent_sizes'] = cfg.relation_agent_sizes
+    result['relation_bone_edges'] = cfg.relation_bone_edges
+    result['coarse_ddim_timesteps'] = cfg.coarse_ddim_timesteps
+    result['coarse_loss_weight'] = cfg.coarse_loss_weight
+    result['cascade_contract'] = 'independent_x0_and_residual_eps_with_joint_gate_v1'
     return result
 
 

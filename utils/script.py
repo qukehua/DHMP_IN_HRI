@@ -6,28 +6,10 @@ from tqdm import tqdm
 from utils import get_position_inputs
 from utils.motion_latent import encode_observation
 from utils.visualization import render_animation
-from models.default import MotionTransformer
-from models.condition_two_stage import MotionTransformerTwoStage
 from models.cascade import MotionDiffusionCascade
 from models.diffusion import Diffusion
 from importlib import import_module
 from scipy.spatial.distance import pdist, squareform
-
-
-class LegacyConditionLengthAdapter(MotionTransformer):
-    """Keep the optional default baseline usable with T != M.
-
-    This baseline interpolates observed DCT coefficients to its existing token
-    length; it is not ReFusion's learned observation-to-future projection.
-    No ground-truth future or repeated-pose time padding is used.
-    """
-
-    def forward(self, x, timesteps, mod=None):
-        if mod is not None and mod.shape[1] != x.shape[1]:
-            mod = torch.nn.functional.interpolate(
-                mod.transpose(1, 2), size=x.shape[1], mode='linear',
-                align_corners=False).transpose(1, 2)
-        return super().forward(x, timesteps, mod=mod)
 
 
 def _joint_pair_layout(cfg, skeleton):
@@ -52,42 +34,21 @@ def _joint_pair_layout(cfg, skeleton):
 
 
 def create_model_and_diffusion(cfg, skeleton=None):
-    """
-    create TransLinear model and Diffusion
-    """
-    model_variant = getattr(cfg, 'model_variant', 'default')
-    interaction_mode = getattr(cfg, 'interaction_mode', 'legacy')
-    interaction_options = {}
-    if interaction_mode == 'joint_pair':
-        if model_variant not in ('two_stage', 'cascade'):
-            raise ValueError('Joint-pair interaction requires model_variant: two_stage or cascade.')
-        if getattr(cfg, 'use_velocity_input', False):
-            raise ValueError('Joint-pair distances require position conditioning (use_velocity_input: false).')
-        _joint_pair_layout(cfg, skeleton)
-        interaction_options = dict(
-            interaction_mode=interaction_mode, idct_obs=cfg.idct_m_obs,
-            relation_agent_sizes=cfg.relation_agent_sizes, relation_bone_edges=cfg.relation_bone_edges,
-        )
-    elif interaction_mode != 'legacy':
-        raise ValueError(f'Unknown interaction_mode {interaction_mode!r}.')
-    if model_variant == 'two_stage':
-        model_cls = MotionTransformerTwoStage
-    elif model_variant == 'cascade':
-        if interaction_mode != 'joint_pair':
-            raise ValueError('Cascade requires joint_pair interaction.')
-        model_cls = MotionDiffusionCascade
-    elif model_variant == 'default':
-        model_cls = LegacyConditionLengthAdapter
-    else:
-        raise ValueError(
-            f"Unknown model_variant '{model_variant}'. "
-            "Supported values are: 'default', 'two_stage', 'cascade'."
-        )
-    model = model_cls(
+    """Build the only supported model: the A2Fusion diffusion cascade."""
+    if getattr(cfg, 'model_variant', 'cascade') != 'cascade' or getattr(cfg, 'interaction_mode', 'joint_pair') != 'joint_pair':
+        raise ValueError('Only the A2Fusion cascade with joint_pair interaction is supported.')
+    if getattr(cfg, 'use_velocity_input', False):
+        raise ValueError('Joint-pair distances require position conditioning.')
+    _joint_pair_layout(cfg, skeleton)
+    interaction_options = dict(
+        idct_obs=cfg.idct_m_obs,
+        relation_agent_sizes=cfg.relation_agent_sizes, relation_bone_edges=cfg.relation_bone_edges,
+    )
+    model = MotionDiffusionCascade(
         input_feats=3 * cfg.joint_num,  # 3 means x, y, z
         cond_feats=3 * cfg.cond_joint_num,
         human_cond_joint_num=cfg.joint_num,
-        num_frames=cfg.t_pred if model_variant in ('two_stage', 'cascade') else cfg.n_pre,
+        num_frames=cfg.t_pred,
         cond_frames=cfg.t_his,
         num_layers=cfg.num_layers,
         num_heads=cfg.num_heads,
@@ -108,7 +69,7 @@ def create_model_and_diffusion(cfg, skeleton=None):
         dct=cfg.dct_m_pred,
         idct=cfg.idct_m_pred,
         n_pre=cfg.n_pre,
-        coarse_ddim_timesteps=getattr(cfg, 'coarse_ddim_timesteps', None) if model_variant == 'cascade' else None,
+        coarse_ddim_timesteps=getattr(cfg, 'coarse_ddim_timesteps', None),
     )
     return model, diffusion
 
