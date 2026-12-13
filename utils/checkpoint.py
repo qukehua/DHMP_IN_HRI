@@ -21,6 +21,10 @@ def model_contract(cfg):
         result['interaction_mode'] = 'joint_pair'
         result['relation_agent_sizes'] = cfg.relation_agent_sizes
         result['relation_bone_edges'] = cfg.relation_bone_edges
+    if getattr(cfg, 'model_variant', None) == 'cascade':
+        result['coarse_ddim_timesteps'] = cfg.coarse_ddim_timesteps
+        result['coarse_loss_weight'] = cfg.coarse_loss_weight
+        result['cascade_contract'] = 'independent_x0_and_residual_eps_with_joint_gate_v1'
     return result
 
 

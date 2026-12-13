@@ -252,6 +252,8 @@ class MotionTransformerTwoStage(nn.Module):
                  idct_obs=None,
                  relation_agent_sizes=None,
                  relation_bone_edges=(),
+                 joint_gate=False,
+                 coarse_condition=False,
                  **kargs):
         super().__init__()
         del activation, kargs
@@ -320,6 +322,14 @@ class MotionTransformerTwoStage(nn.Module):
             )
 
         self.motion_joint_embed = nn.Linear(3, latent_dim)
+        self.coarse_embed = nn.Linear(3, latent_dim) if coarse_condition else None
+        # Scalar gate per human joint; separate from partner-normalized attention.
+        self.interaction_gate = (nn.Sequential(nn.LayerNorm(2 * latent_dim),
+            nn.Linear(2 * latent_dim, latent_dim), nn.SiLU(), nn.Linear(latent_dim, 1))
+            if joint_gate and self.joint_pair_interaction is not None else None)
+        if self.interaction_gate is not None:
+            nn.init.zeros_(self.interaction_gate[-1].weight)
+            nn.init.zeros_(self.interaction_gate[-1].bias)
         self.t_embedder = nn.Sequential(
             nn.Linear(latent_dim, latent_dim),
             nn.SiLU(),
@@ -507,11 +517,32 @@ class MotionTransformerTwoStage(nn.Module):
             self.interaction_token_proj(interaction),
             self.interaction_frequency_proj, num_coefficients,
         )
+        gate = None
+        if self.interaction_gate is not None:
+            gate = self._interaction_gate(human_tokens, interaction, has_partner)
+            stage2_tokens = stage2_tokens * gate[:, None, :, None]
         interaction_global = self.interaction_global_proj(self.interaction_global_pool(stage2_tokens.flatten(1, 2)))
+        if gate is not None:
+            # Prevent projection biases from restoring a fully suppressed interaction.
+            interaction_global = interaction_global * gate.mean(dim=1, keepdim=True)
         if has_partner is not None:
             stage2_tokens = stage2_tokens * has_partner[:, None, None, None]
             interaction_global = interaction_global * has_partner[:, None]
         return stage2_tokens, interaction_global
+
+    def _interaction_gate(self, human_tokens, interaction, has_partner):
+        features = torch.cat((human_tokens.mean(dim=1), interaction.mean(dim=1)), dim=-1)
+        return self.interaction_gate(features).squeeze(-1).sigmoid() * has_partner[:, None]
+
+    def joint_gate_values(self, mod):
+        """Pre-injection scalar gate [B,J_h], distinct from pair attention weights."""
+        if self.interaction_gate is None:
+            raise ValueError('Joint gate requires the gated joint-pair branch.')
+        human, partner = mod.split((self.input_feats, self.cond_feats - self.input_feats), dim=-1)
+        human_tokens = self._observed_joint_tokens(human, self.human_joint_embed, self.human_joint_pos_embed)
+        partner_tokens = self._observed_joint_tokens(partner, self.robot_joint_embed, self.robot_joint_pos_embed)
+        interaction, present = self.joint_pair_interaction(mod, human_tokens, partner_tokens)
+        return self._interaction_gate(human_tokens, interaction, present)
 
     def _legacy_interaction(self, human_tokens, robot_tokens):
         bsz, seq_len, _, _ = human_tokens.shape
@@ -554,7 +585,7 @@ class MotionTransformerTwoStage(nn.Module):
             -1, -1, self.human_cond_joint_num, -1
         )
 
-    def forward(self, x, timesteps, mod=None):
+    def forward(self, x, timesteps, mod=None, coarse=None):
         if x.ndim != 3:
             raise ValueError(f"Input x must be [B, K, D_h], got shape {tuple(x.shape)}.")
         bsz, seq_len, feat_dim = x.shape
@@ -565,6 +596,12 @@ class MotionTransformerTwoStage(nn.Module):
 
         x = x.reshape(bsz, seq_len, self.input_joint_num, 3)
         x = self.motion_joint_embed(x)
+        if self.coarse_embed is not None:
+            if coarse is None or coarse.shape != (bsz, seq_len, self.input_feats):
+                raise ValueError('Refinement requires a clean coarse motion with the same DCT shape.')
+            x = x + self.coarse_embed(coarse.reshape(bsz, seq_len, self.input_joint_num, 3))
+        elif coarse is not None:
+            raise ValueError('This denoiser does not accept a coarse condition.')
         x = x + self.pos_embed[:, :seq_len].unsqueeze(2) + self.motion_joint_pos_embed
         c_base = self.t_embedder(timestep_embedding(timesteps, self.latent_dim))
 

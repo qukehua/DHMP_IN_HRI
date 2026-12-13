@@ -8,6 +8,7 @@ from utils.motion_latent import encode_observation
 from utils.visualization import render_animation
 from models.default import MotionTransformer
 from models.condition_two_stage import MotionTransformerTwoStage
+from models.cascade import MotionDiffusionCascade
 from models.diffusion import Diffusion
 from importlib import import_module
 from scipy.spatial.distance import pdist, squareform
@@ -58,8 +59,8 @@ def create_model_and_diffusion(cfg, skeleton=None):
     interaction_mode = getattr(cfg, 'interaction_mode', 'legacy')
     interaction_options = {}
     if interaction_mode == 'joint_pair':
-        if model_variant != 'two_stage':
-            raise ValueError('Joint-pair interaction requires model_variant: two_stage.')
+        if model_variant not in ('two_stage', 'cascade'):
+            raise ValueError('Joint-pair interaction requires model_variant: two_stage or cascade.')
         if getattr(cfg, 'use_velocity_input', False):
             raise ValueError('Joint-pair distances require position conditioning (use_velocity_input: false).')
         _joint_pair_layout(cfg, skeleton)
@@ -71,18 +72,22 @@ def create_model_and_diffusion(cfg, skeleton=None):
         raise ValueError(f'Unknown interaction_mode {interaction_mode!r}.')
     if model_variant == 'two_stage':
         model_cls = MotionTransformerTwoStage
+    elif model_variant == 'cascade':
+        if interaction_mode != 'joint_pair':
+            raise ValueError('Cascade requires joint_pair interaction.')
+        model_cls = MotionDiffusionCascade
     elif model_variant == 'default':
         model_cls = LegacyConditionLengthAdapter
     else:
         raise ValueError(
             f"Unknown model_variant '{model_variant}'. "
-            "Supported values are: 'default', 'two_stage'."
+            "Supported values are: 'default', 'two_stage', 'cascade'."
         )
     model = model_cls(
         input_feats=3 * cfg.joint_num,  # 3 means x, y, z
         cond_feats=3 * cfg.cond_joint_num,
         human_cond_joint_num=cfg.joint_num,
-        num_frames=cfg.t_pred if model_variant == 'two_stage' else cfg.n_pre,
+        num_frames=cfg.t_pred if model_variant in ('two_stage', 'cascade') else cfg.n_pre,
         cond_frames=cfg.t_his,
         num_layers=cfg.num_layers,
         num_heads=cfg.num_heads,
@@ -102,7 +107,8 @@ def create_model_and_diffusion(cfg, skeleton=None):
         mod_test=cfg.mod_test,
         dct=cfg.dct_m_pred,
         idct=cfg.idct_m_pred,
-        n_pre=cfg.n_pre
+        n_pre=cfg.n_pre,
+        coarse_ddim_timesteps=getattr(cfg, 'coarse_ddim_timesteps', None) if model_variant == 'cascade' else None,
     )
     return model, diffusion
 

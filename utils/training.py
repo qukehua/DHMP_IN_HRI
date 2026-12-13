@@ -114,6 +114,19 @@ class Trainer:
             gt_vel = gt_sequence[:, 1:] - gt_sequence[:, :-1]
         return self.criterion(pred_vel, gt_vel)
 
+    def compute_training_losses(self, model, traj_dct, traj_dct_mod, traj):
+        if getattr(model, 'is_cascade', False):
+            total, coarse, refine = self.diffusion.cascade_losses(
+                model, traj_dct, traj_dct_mod, self.cfg.coarse_loss_weight)
+            return total, refine, None, coarse
+        t = self.diffusion.sample_timesteps(traj.shape[0]).to(self.cfg.device)
+        x_t, noise = self.diffusion.noise_motion(traj_dct, t)
+        predicted_noise = model(x_t, t, mod=traj_dct_mod)
+        noise_loss = self.criterion(predicted_noise, noise)
+        velocity_loss = self.compute_velocity_aux_loss(x_t, t, predicted_noise, traj)
+        loss = noise_loss if velocity_loss is None else noise_loss + self.cfg.velocity_loss_weight * velocity_loss
+        return loss, noise_loss, velocity_loss, None
+
     def loop(self):
         self.before_train()
         # Epoch progress bar
@@ -173,6 +186,7 @@ class Trainer:
         self.t_s = time.time()
         self.train_losses = AverageMeter()
         self.train_noise_losses = AverageMeter()
+        self.train_coarse_losses = AverageMeter()
         self.train_velocity_losses = AverageMeter()
         self.logger.info(f"Starting training epoch {self.iter}:")
 
@@ -192,14 +206,10 @@ class Trainer:
                     traj_dct_mod = None
 
             # train
-            t = self.diffusion.sample_timesteps(traj.shape[0]).to(self.cfg.device)
-            x_t, noise = self.diffusion.noise_motion(traj_dct, t)
-            predicted_noise = self.model(x_t, t, mod=traj_dct_mod)
-            noise_loss = self.criterion(predicted_noise, noise)
-            velocity_loss = self.compute_velocity_aux_loss(x_t, t, predicted_noise, traj)
-            loss = noise_loss
-            if velocity_loss is not None:
-                loss = loss + self.cfg.velocity_loss_weight * velocity_loss
+            loss, noise_loss, velocity_loss, coarse_loss = self.compute_training_losses(
+                self.model, traj_dct, traj_dct_mod, traj)
+            if coarse_loss is not None:
+                self.train_coarse_losses.update(coarse_loss.item(), traj.shape[0])
 
             self.optimizer.zero_grad()
             loss.backward()
@@ -224,10 +234,14 @@ class Trainer:
                 'vel': f'{self.train_velocity_losses.avg:.4f}'
             })
 
-            del loss, noise_loss, velocity_loss, traj, traj_cond, traj_dct, traj_dct_mod, traj_np, traj_cond_np
+            del loss, noise_loss, velocity_loss, coarse_loss, traj, traj_cond, traj_dct, traj_dct_mod, traj_np, traj_cond_np
 
     def after_train_step(self):
         self.lr_scheduler.step()
+        if getattr(self.model, 'is_cascade', False):
+            self.logger.info('Cascade train coarse x0 MSE: %.6f', self.train_coarse_losses.avg)
+            if self.wandb_logger is not None:
+                self.wandb_logger.log({'train/coarse_x0_loss': self.train_coarse_losses.avg})
         self.lrs.append(self.optimizer.param_groups[0]['lr'])
         self.logger.info(
             '====> Epoch: {} Time: {:.2f} Train Loss: {} Noise Loss: {} Velocity Loss: {} lr: {:.5f}'.format(
@@ -256,6 +270,7 @@ class Trainer:
         self.t_s = time.time()
         self.val_losses = AverageMeter()
         self.val_noise_losses = AverageMeter()
+        self.val_coarse_losses = AverageMeter()
         self.val_velocity_losses = AverageMeter()
         val_key = (
             'val'
@@ -297,16 +312,12 @@ class Trainer:
                     if np.random.random() > self.cfg.mod_test:
                         traj_dct_mod = None
 
-                    t = self.diffusion.sample_timesteps(traj.shape[0]).to(self.cfg.device)
-                    x_t, noise = self.diffusion.noise_motion(traj_dct, t)
                     # Score the same parameters that after_val_step saves.
                     validation_model = self.ema_model if self.ema_model is not None else self.model
-                    predicted_noise = validation_model(x_t, t, mod=traj_dct_mod)
-                    noise_loss = self.criterion(predicted_noise, noise)
-                    velocity_loss = self.compute_velocity_aux_loss(x_t, t, predicted_noise, traj)
-                    loss = noise_loss
-                    if velocity_loss is not None:
-                        loss = loss + self.cfg.velocity_loss_weight * velocity_loss
+                    loss, noise_loss, velocity_loss, coarse_loss = self.compute_training_losses(
+                        validation_model, traj_dct, traj_dct_mod, traj)
+                    if coarse_loss is not None:
+                        self.val_coarse_losses.update(coarse_loss.item(), traj.shape[0])
 
                     self.val_losses.update(loss.item(), traj.shape[0])
                     self.val_noise_losses.update(noise_loss.item(), traj.shape[0])
@@ -317,7 +328,7 @@ class Trainer:
                         if velocity_loss is not None:
                             self.tb_logger.add_scalar('Loss/val_velocity', velocity_loss.item(), self.iter)
 
-                del loss, noise_loss, velocity_loss, traj, traj_cond, traj_dct, traj_dct_mod, traj_np, traj_cond_np
+                del loss, noise_loss, velocity_loss, coarse_loss, traj, traj_cond, traj_dct, traj_dct_mod, traj_np, traj_cond_np
         finally:
             np.random.set_state(np_state)
             torch.random.set_rng_state(torch_state)
@@ -325,6 +336,10 @@ class Trainer:
                 torch.cuda.set_rng_state_all(cuda_states)
 
     def after_val_step(self):
+        if getattr(self.model, 'is_cascade', False):
+            self.logger.info('Cascade validation coarse x0 MSE: %.6f', self.val_coarse_losses.avg)
+            if self.wandb_logger is not None:
+                self.wandb_logger.log({'val/coarse_x0_loss': self.val_coarse_losses.avg})
         self.logger.info(
             '====> Epoch: {} Time: {:.2f} Val Loss: {} Noise Loss: {} Velocity Loss: {}'.format(
                 self.iter,
